@@ -565,6 +565,7 @@ import { WebTerminalInputController, WebTerminalInputWireState } from './core/we
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
 import { codexNativeComposerState, refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
+import { clearOwnCodexComposerResidue } from './services/codex-composer-residue.js';
 import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
 import { refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked } from './services/traex-terminal-session.js';
 import { splitTraexAdoptEvents } from './services/traex-transcript.js';
@@ -8831,7 +8832,19 @@ function armNativeInputBlockRecheck(): void {
       return;
     }
     if (sessionInputBlocksDeliveryNow()) {
-      armNativeInputBlockRecheck();
+      // A Codex composer copy of a steer Codex already received is not a
+      // draft: clear it on the adapter's proof, otherwise keep holding.
+      const target = backend;
+      void clearOwnCodexResidueBeforeDelivery(target).then(cleared => {
+        if (generation !== cliSpawnGeneration) return;
+        if (!cleared || sessionInputBlocksDeliveryNow()) {
+          armNativeInputBlockRecheck();
+          return;
+        }
+        nativeInputBlockLogged = false;
+        void flushPending();
+        void flushPendingInjections();
+      });
       return;
     }
     nativeInputBlockLogged = false;
@@ -8839,6 +8852,24 @@ function armNativeInputBlockRecheck(): void {
     void flushPendingInjections();
   }, NATIVE_INPUT_BLOCK_RECHECK_MS);
   nativeInputBlockRetryTimer.unref?.();
+}
+
+/** Codex can restore a steer it already committed into its composer; that copy
+ * is not a human draft. Clear it only when codex-composer-residue proves it is
+ * botmux's own delivered steer, and report whether the composer is now empty. */
+async function clearOwnCodexResidueBeforeDelivery(target: SessionBackend | null): Promise<boolean> {
+  if (!target || lastInitConfig?.cliId !== 'codex' || !target.captureInputState) return false;
+  const generation = cliSpawnGeneration;
+  const cleared = await clearOwnCodexComposerResidue(adapterInputHandle(target), codexResidueContext());
+  if (!cleared || backend !== target || generation !== cliSpawnGeneration) return false;
+  log('Cleared a Codex composer copy of a steer Codex had already received; resuming held input');
+  return true;
+}
+
+/** Web-terminal evidence for codex-composer-residue. Adopted panes are driven
+ * from terminals botmux cannot observe, so they never get it (fail closed). */
+function codexResidueContext(): { webInputGeneration?: () => number } {
+  return lastInitConfig?.adoptMode === true ? {} : { webInputGeneration: () => webTerminalInputGeneration };
 }
 
 function notifyNativeInputBlocked(): void {
@@ -37874,8 +37905,12 @@ async function flushPending(): Promise<void> {
       || pendingSessionRename !== null || pendingRawInputs.length > 0 || pendingAdoptMessages.length > 0);
   if (!traexQuestionDeliveryOwnsInput()
     && (lastInitConfig?.cliId !== 'codex' || codexDirectWriteNeedsHardGuard) && sessionInputBlocksDeliveryNow()) {
-    holdNativeInputForHardBlock();
-    return;
+    const target = backend;
+    if (!(await clearOwnCodexResidueBeforeDelivery(target)) || sessionInputBlocksDeliveryNow()) {
+      holdNativeInputForHardBlock();
+      return;
+    }
+    if (isFlushing || backend !== target || cliRestartInProgress || webTerminalInputWireDirty()) return;
   }
   // Pi: same native startup boundary as markPromptReady, checked independently
   // because type-ahead flush paths and the first-prompt timeout can bypass it.
@@ -38200,10 +38235,12 @@ async function flushPending(): Promise<void> {
       return;
     }
     if (supportedSessionRenameReady && pendingSessionRename !== null && backend && cliAdapter) {
-      if (sessionInputBlocksDeliveryNow()) {
+      if (sessionInputBlocksDeliveryNow()
+        && (!(await clearOwnCodexResidueBeforeDelivery(backend)) || sessionInputBlocksDeliveryNow())) {
         holdNativeInputForHardBlock();
         return;
       }
+      if (!backend || pendingSessionRename === null) return;
       const title = pendingSessionRename;
       const buildRename = cliAdapter.buildSessionRenameCommand!;
       const renameBackend = backend;
@@ -38438,7 +38475,7 @@ async function flushPending(): Promise<void> {
           const target: SessionBackend = backend;
           const generation = cliSpawnGeneration;
           const settleHead = pendingMessages[0];
-          const refused = await cliAdapter.settleInputBox(adapterInputHandle(target));
+          const refused = await cliAdapter.settleInputBox(adapterInputHandle(target), codexResidueContext());
           if (backend !== target || generation !== cliSpawnGeneration || cliRestartInProgress || webTerminalInputWireDirty()) break;
           // A lifecycle path (STOP, coalesce, cancel) may have emptied or shifted
           // the queue while the composer was settling.
@@ -39448,6 +39485,7 @@ async function flushPending(): Promise<void> {
               frozenInputHandle,
               msg,
               {
+                ...codexResidueContext(),
                 turnId: item.turnId,
                 dispatchAttempt: item.dispatchAttempt,
                 ...(writeAdapter.writeInputDefersPreparation === true ? { beforeSubmit: () => {

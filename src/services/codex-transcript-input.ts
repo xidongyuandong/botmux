@@ -1,7 +1,7 @@
 import type { PtyHandle } from '../adapters/cli/types.js';
 import { codexNativeComposerState } from './codex-terminal-session.js';
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
-import { clearCommittedCodexComposerResidue } from './codex-composer-residue.js';
+import { clearCommittedCodexComposerResidue, type CodexResidueContext } from './codex-composer-residue.js';
 import { delay, scaleMs } from '../utils/timing.js';
 
 /** Native full-screen pager chrome, not a mention in conversation/scrollback.
@@ -54,7 +54,10 @@ const settled = new WeakMap<PtyHandle, { pid: number | undefined; at: number }>(
  * Snapshot-less transports cannot navigate a pager; they retain their ordinary
  * one-shot paste path. A supplied but unavailable snapshot fails closed.
  * An input box that is not yet empty (still redrawing) gets a bounded wait. */
-export async function prepareCodexTranscriptInput(terminal: PtyHandle): Promise<string | undefined> {
+export async function prepareCodexTranscriptInput(
+  terminal: PtyHandle,
+  context?: CodexResidueContext,
+): Promise<string | undefined> {
   if (!terminal.captureInputState) return undefined;
   const handoff = settled.get(terminal);
   settled.delete(terminal);
@@ -92,7 +95,7 @@ export async function prepareCodexTranscriptInput(terminal: PtyHandle): Promise<
       // turn end. Clear only that exact, rollout-proven botmux input (each one
       // at most once), then keep observing: writing still needs 'empty', and
       // the frames before Codex applies the clear are a redraw, not a draft.
-      if (clearCommittedCodexComposerResidue(terminal, state)) {
+      if (clearCommittedCodexComposerResidue(terminal, state, context)) {
         draftSince = undefined;
         redrawing = true;
         await delay(50);
@@ -130,8 +133,11 @@ export async function prepareCodexTranscriptInput(terminal: PtyHandle): Promise<
 /** prepareCodexTranscriptInput for an input that has not left the queue yet:
  * the same verdict, and the write that follows within a second treats a
  * draft-looking frame as part of the redraw this check waited through. */
-export async function settleCodexInputBox(terminal: PtyHandle): Promise<string | undefined> {
-  const refused = await prepareCodexTranscriptInput(terminal);
+export async function settleCodexInputBox(
+  terminal: PtyHandle,
+  context?: CodexResidueContext,
+): Promise<string | undefined> {
+  const refused = await prepareCodexTranscriptInput(terminal, context);
   if (!refused && terminal.captureInputState) settled.set(terminal, { pid: terminal.cliPid, at: Date.now() });
   return refused;
 }

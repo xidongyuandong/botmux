@@ -133,6 +133,10 @@ export interface WriteInputContext {
    *  and its Enter — so the key would answer that page instead of submitting?
    *  See TraeX's writeInput for how an adapter honours it. */
   submitGuard?: SubmitGuard;
+  /** Current count of direct web-terminal input forwards. Codex only clears a
+   *  composer copy of its own committed steer when this did not change since
+   *  that steer was written (see codex-composer-residue). */
+  webInputGeneration?: () => number;
 }
 
 export interface SubmitGuard {
@@ -973,7 +977,7 @@ export interface CliAdapter {
   /** The pre-write input-box check writeInput starts with, run on a spawn's
    * opening input before it leaves the worker's queue: a refusal (the reason)
    * keeps it queued until inputBoxReady holds again instead of failing it. */
-  readonly settleInputBox?: (pty: PtyHandle) => Promise<string | undefined>;
+  readonly settleInputBox?: (pty: PtyHandle, context?: Pick<WriteInputContext, 'webInputGeneration'>) => Promise<string | undefined>;
 
   /**
    * Longer PTY-silence window used ONLY before this CLI process's FIRST idle
