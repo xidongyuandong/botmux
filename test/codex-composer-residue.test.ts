@@ -183,10 +183,14 @@ async function steerCommitted(t: ReturnType<typeof codexTerminal>, text = STEERE
 
 /** A terminal for the pure API: a steer remembered while busy, committed, the
  *  turn ended, then `viewport` on screen. */
-function tallTerminal(text: string, viewport = TALL_VIEWPORT, cursor: { x: number; y: number } = { x: 5, y: 26 }) {
+function tallTerminal(
+  text: string, viewport = TALL_VIEWPORT, cursor: { x: number; y: number } = { x: 5, y: 26 },
+  before?: (term: PtyHandle) => void,
+) {
   const writes: string[] = [];
   let screen = { viewport: `Previous conversation\n${BUSY_ROW}\n› \n  gpt-5 · /tmp · Ready\n  ? for shortcuts\n`, cursor: { x: 2, y: 2 } };
   const term = { cliPid: 777, write: (d: string) => { writes.push(d); }, captureInputState: () => screen } as unknown as PtyHandle;
+  before?.(term);
   rememberCodexSubmittedInput(term, text, context, { sessionId: SID, codexHome: home });
   commitToRollout(text);
   endTurnInRollout();
@@ -455,6 +459,17 @@ describe('Codex composer residue of an already committed botmux steer', () => {
     expect(writes).toEqual([]);
   });
 
+  it('keeps a scrolled tail once the record of older botmux writes overflowed', () => {
+    const tail = Array.from({ length: 16 }, (_, i) => `r${i + 30}`);
+    const delivered = ['A: please deploy staging', ...tail].join('\n');
+    // Earlier writes that no longer fit the record: one of them could end the same way.
+    const { term, writes, screen } = tallTerminal(delivered, TALL_VIEWPORT, { x: 5, y: 26 }, earlier => {
+      for (let i = 0; i < 3; i++) rememberCodexSubmittedInput(earlier, `${i}`.repeat(200 * 1024), context, { sessionId: SID, codexHome: home });
+    });
+    expect(clearCommittedCodexComposerResidue(term, screen, context)).toBe(false);
+    expect(writes).toEqual([]);
+  });
+
   it('keeps a scrolled tail that another recent botmux write shares', () => {
     // A was a delivered steer; B, written later while idle and never sent,
     // ends in the same visible lines.
@@ -492,6 +507,113 @@ describe('Codex composer residue of an already committed botmux steer', () => {
     commitToRollout('继续');
     endTurnInRollout();
     t.setBusy(false);
+    t.restore('继续');
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: true });
+    expect(t.submitted).toEqual(['继续', '继续', 'third message']);
+  });
+
+  it('does not match a record written before the copy it would cover', async () => {
+    const t = codexTerminal();
+    // An idle copy, delivered, plus another record of the same text (turn not ended).
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    commitToRollout('继续');
+    // A steer whose Enter never landed, written after both records.
+    t.setBusy(true);
+    t.strandNextEnter();
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: false });
+    endTurnInRollout();
+    t.setBusy(false);
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe('继续');
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('does not let a settled earlier steer and an idle copy cover an undelivered steer', async () => {
+    const t = codexTerminal();
+    // Turn 1: a steer, committed, turn ended (no residue).
+    t.setBusy(true);
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    // An idle copy, delivered.
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    // Turn 2: a steer whose Enter never landed.
+    t.setBusy(true);
+    t.strandNextEnter();
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: false });
+    endTurnInRollout();
+    t.setBusy(false);
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe('继续');
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('never clears a text whose copies outgrew the bookkeeping', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    for (let i = 0; i < 9; i++) rememberCodexSubmittedInput(t.target, '继续', context, {}, () => rollout);
+    for (let i = 0; i < 9; i++) commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore('继续');
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe('继续');
+    // Not even after a later, fully proven copy of the same text.
+    t.restore('');
+    t.setBusy(true);
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore('继续');
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('stops clearing in a process whose bookkeeping overflowed', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    // Many texts, each sent more often than can be tracked.
+    for (let text = 0; text < 65; text++) {
+      for (let i = 0; i < 9; i++) rememberCodexSubmittedInput(t.target, `copy ${text}`, context, {}, () => rollout);
+    }
+    expect(await write(t.target, STEERED)).toMatchObject({ submitted: true });
+    commitToRollout(STEERED);
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore(STEERED);
+    expect(await write(t.target, NEXT)).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe(STEERED);
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('does not take a late commit of an idle copy for an undelivered steer', async () => {
+    const t = codexTerminal();
+    // An idle copy whose user record is not written yet.
+    t.strandNextEnter();
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: false });
+    t.restore('');
+    t.setBusy(true);
+    t.strandNextEnter();
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: false });
+    // The idle copy's record lands only now, after the steer's anchor.
+    commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe('继续');
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('forgets a settled copy, so a long rollout does not hide a later one', async () => {
+    const t = codexTerminal();
+    await steerCommitted(t, '继续');
+    appendFileSync(rollout, `${JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'x'.repeat(9 * 1024 * 1024) } })}\n`);
+    endTurnInRollout();
+    await steerCommitted(t, '继续');
     t.restore('继续');
     expect(await write(t.target, 'third message')).toMatchObject({ submitted: true });
     expect(t.submitted).toEqual(['继续', '继续', 'third message']);

@@ -21,21 +21,23 @@ import { findCodexRolloutByPid, findCodexRolloutBySessionId } from './codex-tran
  * already has it, yet the composer is no longer empty, so every later input is
  * held behind a "draft" nobody typed.
  *
+ * Every botmux write into a Codex process is remembered with the rollout size
+ * at that moment. Committed `user` records of a text are matched to its writes
+ * in order (a record only counts for a write made before it). A write whose
+ * record and a later turn end were both seen is settled and forgotten.
+ *
  * Send clear keys only when every one of these holds; otherwise keep holding:
- * 1. botmux pasted this text into this Codex process (keyed by CLI pid) while a
- *    turn was visibly running;
- * 2. no web-terminal input reached the session since its newest such write;
- * 3. the conversation rollout, read from the byte offset it had at the oldest
- *    remembered write of that text, holds at least as many committed `user`
- *    records of the text as botmux wrote, the last one followed by the end of
- *    a turn; and no turn is running now. A copy whose Enter never landed is
- *    therefore never covered by another copy's commit;
- * 4. the composer shows exactly that text (whitespace-insensitive), or, when
- *    Codex scrolled a tall composer (`↑` marker), exactly its tail — and that
- *    tail belongs to no other recent botmux write;
- * 5. the cursor sits at the end of the composer text, so Ctrl-U removes all of
+ * 1. the newest botmux write of the text was a steer: pasted while a turn was
+ *    visibly running, with no web-terminal input since;
+ * 2. every remembered write of the text has its own committed `user` record,
+ *    the last one is followed by a turn end, and no turn is running now — so
+ *    a copy whose Enter never landed is never covered by another copy's commit;
+ * 3. the composer shows exactly that text (whitespace-insensitive), or, when
+ *    Codex scrolled a tall composer (`↑` marker), exactly its tail — and no
+ *    other text botmux wrote into this process ends in that tail;
+ * 4. the cursor sits at the end of the composer text, so Ctrl-U removes all of
  *    it (a cursor moved back means someone is editing: hold);
- * 6. a second capture taken right before the keys is identical to the first.
+ * 5. a second capture taken right before the keys is identical to the first.
  *
  * Each remembered text can trigger at most one clear.
  */
@@ -47,25 +49,39 @@ export interface CodexResidueContext {
 interface SubmittedCodexInput {
   readonly key: string;
   readonly lineCount: number;
-  readonly webInputGeneration: number;
-  readonly rollout: { readonly path: string; readonly offset: number };
+  /** Written into a visibly running turn with web-terminal evidence. */
+  readonly steer: boolean;
+  readonly webInputGeneration: number | undefined;
+  /** Rollout and its size at the write; none before Codex created it. */
+  readonly rollout: { readonly path: string; readonly offset: number } | undefined;
 }
 
 interface ProcessMemory {
-  /** Steers written into a running turn, oldest first. */
-  steers: SubmittedCodexInput[];
-  /** Keys of every recent botmux write, steer or not, to judge a scrolled tail. */
-  recentKeys: string[];
+  /** Unsettled writes, oldest first. */
+  writes: SubmittedCodexInput[];
+  /** Texts whose bookkeeping overflowed: never cleared for this process. */
+  poisoned: Set<string>;
+  /** The poisoned set itself overflowed: never clear in this process. */
+  disabled: boolean;
+  /** The rollout last located for this process. */
+  rolloutPath?: string;
+  /** Every text botmux wrote into this process, to judge a scrolled tail. */
+  allKeys: string[];
+  allKeysChars: number;
+  /** allKeys lost an entry: a scrolled tail can no longer be judged unique. */
+  tailsUncertain: boolean;
 }
 
 type InputState = { viewport: string; cursor: { x: number; y: number } };
 type LocateRollout = (pid: number, sessionId: string | undefined, codexHome: string | undefined) => string | undefined;
 
-const MAX_STEERS_PER_PROCESS = 6;
-const MAX_RECENT_KEYS_PER_PROCESS = 8;
+const MAX_WRITES_PER_TEXT = 8;
+const MAX_WRITES_PER_PROCESS = 32;
+const MAX_POISONED_PER_PROCESS = 64;
+const MAX_KEY_CHARS_PER_PROCESS = 512 * 1024;
 const MAX_REMEMBERED_PROCESSES = 8;
 /** Bounded rollout reads on the (rare) refusal path: the window after the
- *  anchor for the user records, and the file tail for the turn end. */
+ *  oldest anchor for the user records, and the file tail for the turn end. */
 const ROLLOUT_WINDOW_BYTES = 8 * 1024 * 1024;
 /** Ctrl-U (kill to line start) never interrupts, quits or submits; on an
  *  empty composer it is a no-op, so the bounded press count may overshoot. */
@@ -112,7 +128,8 @@ function fileSize(path: string): number | undefined {
 }
 
 function memoryFor(pid: number): ProcessMemory {
-  const memory = remembered.get(pid) ?? { steers: [], recentKeys: [] };
+  const memory = remembered.get(pid)
+    ?? { writes: [], poisoned: new Set<string>(), disabled: false, allKeys: [], allKeysChars: 0, tailsUncertain: false };
   remembered.delete(pid);
   remembered.set(pid, memory);
   while (remembered.size > MAX_REMEMBERED_PROCESSES) {
@@ -121,11 +138,30 @@ function memoryFor(pid: number): ProcessMemory {
   return memory;
 }
 
+function noteKey(memory: ProcessMemory, key: string): void {
+  if (memory.allKeys.includes(key)) return;
+  memory.allKeys.push(key);
+  memory.allKeysChars += key.length;
+  while (memory.allKeysChars > MAX_KEY_CHARS_PER_PROCESS && memory.allKeys.length > 1) {
+    memory.allKeysChars -= memory.allKeys.shift()!.length;
+    memory.tailsUncertain = true;
+  }
+}
+
+/** Forget every write of `key` and never clear it again in this process:
+ *  dropping only some of its writes would let a commit cover the wrong copy.
+ *  Too many such texts disable clearing for the process altogether. */
+function poison(memory: ProcessMemory, key: string): void {
+  memory.writes = memory.writes.filter(item => item.key !== key);
+  if (memory.poisoned.size >= MAX_POISONED_PER_PROCESS) memory.disabled = true;
+  else memory.poisoned.add(key);
+}
+
 /**
  * Called right before botmux pastes `text` into the Codex process behind
- * `terminal`. Every write is noted for scrolled-tail ambiguity; it becomes a
- * clearable steer only when a turn is visibly running and its rollout anchor
- * is known.
+ * `terminal`. Every write is remembered so committed records can be matched to
+ * the copy that produced them; only a steer into a visibly running turn, with
+ * web-terminal evidence, can later be cleared.
  */
 export function rememberCodexSubmittedInput(
   terminal: PtyHandle,
@@ -138,16 +174,25 @@ export function rememberCodexSubmittedInput(
   const key = composerTextKey(text);
   if (typeof pid !== 'number' || !key) return;
   const memory = memoryFor(pid);
-  memory.recentKeys = [...memory.recentKeys.filter(item => item !== key), key].slice(-MAX_RECENT_KEYS_PER_PROCESS);
+  noteKey(memory, key);
+  if (memory.poisoned.has(key)) return;
   const generation = context?.webInputGeneration?.();
-  if (generation === undefined || !codexActiveTurnVisible(capture(terminal))) return;
-  const path = locate(pid, opts.sessionId, opts.codexHome);
+  const steer = generation !== undefined && codexActiveTurnVisible(capture(terminal));
+  // Idle writes only anchor the counting, so they reuse the last located
+  // rollout; a steer always locates it afresh. Different rollouts among the
+  // writes of one text make it unclearable (see anchored).
+  const path = (!steer && memory.rolloutPath) || locate(pid, opts.sessionId, opts.codexHome);
+  if (path) memory.rolloutPath = path;
   const offset = path ? fileSize(path) : undefined;
-  if (!path || offset === undefined) return;
-  const entry: SubmittedCodexInput = {
-    key, lineCount: text.split('\n').length, webInputGeneration: generation, rollout: { path, offset },
-  };
-  memory.steers = [...memory.steers, entry].slice(-MAX_STEERS_PER_PROCESS);
+  const rollout = path && offset !== undefined ? { path, offset } : undefined;
+  settle(memory, key);
+  memory.writes.push({ key, lineCount: text.split('\n').length, steer, webInputGeneration: generation, rollout });
+  if (memory.writes.filter(item => item.key === key).length > MAX_WRITES_PER_TEXT) poison(memory, key);
+  while (memory.writes.length > MAX_WRITES_PER_PROCESS) {
+    const oldest = memory.writes[0]!.key;
+    settle(memory, oldest);
+    if (memory.writes.length > MAX_WRITES_PER_PROCESS && memory.writes[0]!.key === oldest) poison(memory, oldest);
+  }
 }
 
 interface ComposerBody {
@@ -211,9 +256,11 @@ function cursorAtTextEnd(cursor: InputState['cursor'], body: ComposerBody): bool
 
 /** The key of the remembered text the composer shows, if exactly one fits. */
 function residueKey(memory: ProcessMemory, body: ComposerBody): string | undefined {
-  if (!body.scrolled) return memory.steers.some(item => item.key === body.key) ? body.key : undefined;
-  const keys = new Set([...memory.recentKeys, ...memory.steers.map(item => item.key)]);
-  const fits = [...keys].filter(key => key.length > body.key.length && key.endsWith(body.key));
+  if (!body.scrolled) return body.key;
+  // The hidden part is not on screen, so the visible tail must be unique among
+  // every text botmux wrote here; once that record overflowed, hold.
+  if (memory.tailsUncertain) return undefined;
+  const fits = memory.allKeys.filter(key => key.length > body.key.length && key.endsWith(body.key));
   return fits.length === 1 ? fits[0] : undefined;
 }
 
@@ -247,47 +294,80 @@ function userRecordText(obj: any): string | undefined {
     .join('');
 }
 
+export interface CommitMatch {
+  /** Per write (same order): end offset of its committed record, if any. */
+  commits: Array<number | undefined>;
+  /** Whether a turn end follows the record that ended at this offset. */
+  turnEndedAfter(position: number): boolean;
+}
+
 /**
- * At least `count` committed `user` records with this key after `offset`
- * (searched within `maxBytes`), and a turn end after the last of them. The
- * turn end is also looked for in the file's tail, so a long turn whose output
- * outgrows the window still proves its end.
+ * Match committed `user` records of `key` to writes made at the given rollout
+ * offsets, in order: a record counts for the earliest unmatched write made
+ * before it. Records are searched within `maxBytes` after the oldest offset;
+ * a turn end is also looked for in the file's tail, so a long turn whose
+ * output outgrows the window still proves its end.
  */
-export function codexRolloutCommittedAfter(
-  path: string, offset: number, key: string, count = 1, maxBytes = ROLLOUT_WINDOW_BYTES,
-): boolean {
+export function matchCodexRolloutCommits(
+  path: string, offsets: readonly number[], key: string, maxBytes = ROLLOUT_WINDOW_BYTES,
+): CommitMatch | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
     const size = fstatSync(fd).size;
-    const windowEnd = Math.min(size, offset + maxBytes);
-    let position = offset;
-    let found = 0;
-    let lastMatchEnd: number | undefined;
-    for (const line of readRange(fd, offset, windowEnd - offset).split('\n')) {
-      const lineEnd = position + Buffer.byteLength(line) + 1;
-      position = lineEnd;
+    const start = Math.min(...offsets);
+    const windowEnd = Math.min(size, start + maxBytes);
+    const commits: Array<number | undefined> = offsets.map(() => undefined);
+    const turnEnds: number[] = [];
+    let position = start;
+    for (const line of readRange(fd, start, windowEnd - start).split('\n')) {
+      const lineStart = position;
+      position += Buffer.byteLength(line) + 1;
       const obj = parseRecord(line);
       if (!obj) continue;
-      if (lastMatchEnd !== undefined && found >= count) {
-        if (isTurnEnd(obj)) return true;
-        continue;
-      }
+      if (isTurnEnd(obj)) { turnEnds.push(lineStart); continue; }
       const text = userRecordText(obj);
-      if (text && composerTextKey(text) === key) {
-        found++;
-        lastMatchEnd = lineEnd;
+      if (!text || composerTextKey(text) !== key) continue;
+      const write = offsets.findIndex((offset, i) => commits[i] === undefined && offset <= lineStart);
+      if (write >= 0) commits[write] = position;
+    }
+    if (windowEnd < size) {
+      // The window stopped short: also look for turn ends in the file's tail.
+      // A cut-off first line is a fragment of an escaped JSON string: never a record.
+      const tailStart = Math.max(windowEnd, size - maxBytes);
+      let at = tailStart;
+      for (const line of readRange(fd, tailStart, size - tailStart).split('\n')) {
+        if (isTurnEnd(parseRecord(line))) turnEnds.push(at);
+        at += Buffer.byteLength(line) + 1;
       }
     }
-    if (found < count || lastMatchEnd === undefined || windowEnd >= size) return false;
-    const tailStart = Math.max(lastMatchEnd, size - maxBytes);
-    // A cut-off first line is a fragment of an escaped JSON string: never a record.
-    return readRange(fd, tailStart, size - tailStart).split('\n').some(line => isTurnEnd(parseRecord(line)));
+    return { commits, turnEndedAfter: from => turnEnds.some(end => end >= from) };
   } catch {
-    return false;
+    return undefined;
   } finally {
     if (fd !== undefined) { try { closeSync(fd); } catch { /* already closed */ } }
   }
+}
+
+/** Writes of one text sharing one rollout, with their anchors (a write made
+ *  before Codex created the rollout anchors at its start). */
+function anchored(writes: SubmittedCodexInput[]): { path: string; offsets: number[] } | undefined {
+  const path = writes.find(item => item.rollout)?.rollout?.path;
+  if (!path || writes.some(item => item.rollout && item.rollout.path !== path)) return undefined;
+  return { path, offsets: writes.map(item => item.rollout?.offset ?? 0) };
+}
+
+/** Forget writes of `key` whose record and a later turn end were both seen. */
+function settle(memory: ProcessMemory, key: string): void {
+  const writes = memory.writes.filter(item => item.key === key);
+  const anchor = writes.length > 0 ? anchored(writes) : undefined;
+  const match = anchor ? matchCodexRolloutCommits(anchor.path, anchor.offsets, key) : undefined;
+  if (!match) return;
+  const settled = new Set(writes.filter((_, i) => {
+    const commit = match.commits[i];
+    return commit !== undefined && match.turnEndedAfter(commit);
+  }));
+  memory.writes = memory.writes.filter(item => !settled.has(item));
 }
 
 function sameCapture(a: InputState, b: InputState | null): boolean {
@@ -308,29 +388,32 @@ export function clearCommittedCodexComposerResidue(
   const generation = context?.webInputGeneration?.();
   if (typeof pid !== 'number' || generation === undefined) return false;
   const memory = remembered.get(pid);
-  if (!memory) return false;
+  if (!memory || memory.disabled) return false;
   const body = codexComposerBody(state.viewport);
   if (!body || !cursorAtTextEnd(state.cursor, body)) return false;
   if (codexActiveTurnVisible(state)) return false;
   const key = residueKey(memory, body);
-  const writes = memory.steers.filter(item => item.key === key);
+  if (key === undefined) return false;
+  const writes = memory.writes.filter(item => item.key === key);
   const newest = writes.at(-1);
-  if (!newest || newest.webInputGeneration !== generation) return false;
-  const oldest = writes[0]!;
-  if (writes.some(item => item.rollout.path !== oldest.rollout.path)) return false;
+  if (!newest?.steer || newest.webInputGeneration !== generation) return false;
+  const anchor = anchored(writes);
+  if (!anchor) return false;
   // A composer that keeps matching is re-checked every frame; read the
   // rollout at most once per second for the same remembered write.
   const lastRead = proofReadAt.get(newest);
   if (lastRead !== undefined && Date.now() - lastRead < scaleMs(PROOF_REREAD_MS)) return false;
   proofReadAt.set(newest, Date.now());
-  if (!codexRolloutCommittedAfter(oldest.rollout.path, oldest.rollout.offset, newest.key, writes.length)) return false;
+  const match = matchCodexRolloutCommits(anchor.path, anchor.offsets, key);
+  if (!match || match.commits.some(commit => commit === undefined)) return false;
+  const lastCommit = Math.max(...match.commits.filter((commit): commit is number => commit !== undefined));
+  if (!match.turnEndedAfter(lastCommit)) return false;
   // The rollout read took time: the screen must be unchanged right before the
   // keys (sent in the same tick), so nothing typed meanwhile goes with them.
   if (!sameCapture(state, capture(terminal))) return false;
-  memory.steers = memory.steers.filter(item => item.key !== key);
-  const lines = Math.max(...writes.map(item => item.lineCount));
+  memory.writes = memory.writes.filter(item => item.key !== key);
   try {
-    terminal.write(KILL_LINE_START.repeat(Math.min(MAX_KILL_PRESSES, lines * 2 + 2)));
+    terminal.write(KILL_LINE_START.repeat(Math.min(MAX_KILL_PRESSES, newest.lineCount * 2 + 2)));
   } catch { /* The composer re-check decides; a failed clear keeps the hold. */ }
   return true;
 }
