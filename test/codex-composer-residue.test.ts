@@ -12,6 +12,7 @@ import {
   resetCodexComposerResidueMemory,
 } from '../src/services/codex-composer-residue.js';
 import { flushFakeTimers } from './helpers/flush-fake-timers.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const SID = '019dd80d-d922-7a11-8339-0208d8c5b4ee';
 // A botmux Lark envelope: multi-line, with a unique message id.
@@ -30,21 +31,23 @@ const NEXT = [
 /** A TUI applies keys a few frames after the write returns. */
 const KEY_LATENCY_MS = 120;
 const BUSY_ROW = '• Working (12s • esc to interrupt)';
-/** Recorded codex-cli 0.167.0 screen (30-row pane) holding a 45-line draft
- *  r1..r45: the composer scrolled, only r30..r45 show and `↑` marks the rest.
- *  The cursor sits after `r45` at {x: 5, y: 26}. */
-const TALL_VIEWPORT = [
-  '',
-  '  >_ OpenAI Codex (v0.167.0)',
-  '     ~/project',
-  ...Array<string>(8).fill(''),
-  `› r30${' '.repeat(94)}↑`,
-  ...Array.from({ length: 15 }, (_, i) => `  r${i + 31}`),
-  '',
-  '  gpt-5 high · ~/project',
-  `${' '.repeat(74)}⚠ 3 warnings · f2 to view`,
-  '',
-].join('\n');
+/** A recorded codex-cli 0.167.0 screen (30 rows, 100 columns) with `rows`
+ *  placed at their recorded row index; every other row is as recorded. */
+function codex0167Screen(rows: Record<number, string>): string {
+  const screen = Array<string>(31).fill('');
+  screen[1] = '  >_ OpenAI Codex (v0.167.0)';
+  screen[2] = '     ~/project';
+  screen[28] = '  gpt-5 high · ~/project';
+  screen[29] = `${' '.repeat(74)}⚠ 3 warnings · f2 to view`;
+  for (const [row, text] of Object.entries(rows)) screen[Number(row)] = text;
+  return screen.join('\n');
+}
+/** 45-line draft r1..r45 in that pane: the composer scrolled, only r30..r45
+ *  show and `↑` marks the rest. The cursor sits after `r45` at {x: 5, y: 26}. */
+const TALL_VIEWPORT = codex0167Screen({
+  11: `› r30${' '.repeat(94)}↑`,
+  ...Object.fromEntries(Array.from({ length: 15 }, (_, i) => [12 + i, `  r${i + 31}`])),
+});
 let home: string;
 let rollout: string;
 let webInput: number;
@@ -178,15 +181,16 @@ async function steerCommitted(t: ReturnType<typeof codexTerminal>, text = STEERE
   t.setBusy(false);
 }
 
-/** A terminal for the pure API: busy while remembering, then `screen`. */
-function tallTerminal(text: string) {
+/** A terminal for the pure API: a steer remembered while busy, committed, the
+ *  turn ended, then `viewport` on screen. */
+function tallTerminal(text: string, viewport = TALL_VIEWPORT, cursor: { x: number; y: number } = { x: 5, y: 26 }) {
   const writes: string[] = [];
   let screen = { viewport: `Previous conversation\n${BUSY_ROW}\n› \n  gpt-5 · /tmp · Ready\n  ? for shortcuts\n`, cursor: { x: 2, y: 2 } };
   const term = { cliPid: 777, write: (d: string) => { writes.push(d); }, captureInputState: () => screen } as unknown as PtyHandle;
   rememberCodexSubmittedInput(term, text, context, { sessionId: SID, codexHome: home });
   commitToRollout(text);
   endTurnInRollout();
-  screen = { viewport: TALL_VIEWPORT, cursor: { x: 5, y: 26 } };
+  screen = { viewport, cursor };
   return { term, writes, screen };
 }
 
@@ -319,6 +323,8 @@ describe('Codex composer residue of an already committed botmux steer', () => {
     t.setBusy(true);
     expect(await write(t.target, STEERED)).toMatchObject({ submitted: true });
     commitToRollout(STEERED);
+    // Later records of the same turn, but not its end.
+    commitToRollout('environment refresh', 'developer');
     t.setBusy(false);
     t.restore(STEERED);
     expect(await write(t.target, NEXT)).toMatchObject({ submitted: false });
@@ -447,5 +453,183 @@ describe('Codex composer residue of an already committed botmux steer', () => {
     const { term, writes, screen } = tallTerminal(text);
     expect(clearCommittedCodexComposerResidue(term, screen, context)).toBe(false);
     expect(writes).toEqual([]);
+  });
+
+  it('keeps a scrolled tail that another recent botmux write shares', () => {
+    // A was a delivered steer; B, written later while idle and never sent,
+    // ends in the same visible lines.
+    const tail = Array.from({ length: 16 }, (_, i) => `r${i + 30}`);
+    const delivered = ['A: please deploy staging', ...tail].join('\n');
+    const undelivered = ['B: do not deploy, roll back instead', 'extra B line', ...tail].join('\n');
+    const { term, writes, screen } = tallTerminal(delivered);
+    rememberCodexSubmittedInput(term, undelivered, context, { sessionId: SID, codexHome: home });
+    expect(clearCommittedCodexComposerResidue(term, screen, context)).toBe(false);
+    expect(writes).toEqual([]);
+  });
+
+  it('holds two copies of one text in a turn until both are committed', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    // The second copy's Enter is stranded: it waits unsent in the composer.
+    t.strandNextEnter();
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: false });
+    // Only the first copy is committed, after the second copy's anchor.
+    commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe('继续');
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('counts commits from the first copy, even when it was committed before the second was written', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore('继续');
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: true });
+    expect(t.submitted).toEqual(['继续', '继续', 'third message']);
+  });
+
+  it('does not count a commit from before the steer was written', async () => {
+    const t = codexTerminal();
+    // Sent while idle and delivered: not a steer, so not remembered.
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    endTurnInRollout();
+    // The same text as a steer whose Enter never landed.
+    t.setBusy(true);
+    t.strandNextEnter();
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: false });
+    endTurnInRollout();
+    t.setBusy(false);
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe('继续');
+    expect(t.clearKeys()).toBe(0);
+  });
+
+  it('clears two copies of one text once both were committed', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    expect(await write(t.target, '继续')).toMatchObject({ submitted: true });
+    commitToRollout('继续');
+    commitToRollout('继续');
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore('继续');
+    expect(await write(t.target, 'third message')).toMatchObject({ submitted: true });
+    expect(t.submitted).toEqual(['继续', '继续', 'third message']);
+  });
+
+  it('finds the end of a long turn whose output outgrows the read window', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    expect(await write(t.target, STEERED)).toMatchObject({ submitted: true });
+    commitToRollout(STEERED);
+    // More than the 8 MiB window of tool output before the turn ends.
+    appendFileSync(rollout, `${JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'x'.repeat(9 * 1024 * 1024) } })}\n`);
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore(STEERED);
+    expect(await write(t.target, NEXT)).toMatchObject({ submitted: true });
+    expect(t.submitted).toEqual([STEERED, NEXT]);
+  });
+
+  it('does not take a turn end before the commit for the end of a long turn', async () => {
+    const t = codexTerminal();
+    t.setBusy(true);
+    expect(await write(t.target, STEERED)).toMatchObject({ submitted: true });
+    endTurnInRollout();
+    commitToRollout(STEERED);
+    appendFileSync(rollout, `${JSON.stringify({ type: 'response_item', payload: { type: 'function_call_output', output: 'x'.repeat(9 * 1024 * 1024) } })}\n`);
+    t.setBusy(false);
+    t.restore(STEERED);
+    expect(await write(t.target, NEXT)).toMatchObject({ submitted: false });
+    expect(t.draft()).toBe(STEERED);
+  });
+
+  // Cursor positions recorded from codex-cli 0.167.0: whether the cursor is at
+  // the end of the text decides if Ctrl-U removes all of it.
+  it.each([
+    ['CJK, cursor at end', '中文ab', { 26: '› 中文ab' }, { x: 8, y: 26 }, true],
+    ['CJK, cursor one left', '中文ab', { 26: '› 中文ab' }, { x: 7, y: 26 }, false],
+    ['CJK last, cursor one left', 'ab中文', { 26: '› ab中文' }, { x: 6, y: 26 }, false],
+    ['ZWJ emoji, cursor at end', 'ab👨‍👩‍👧', { 26: '› ab👨‍👩‍👧' }, { x: 6, y: 26 }, true],
+    ['ZWJ emoji, cursor one left', 'ab👨‍👩‍👧x', { 26: '› ab👨‍👩‍👧x' }, { x: 6, y: 26 }, false],
+    ['VS16 emoji, cursor at end', 'ab⚠️', { 26: '› ab⚠️' }, { x: 6, y: 26 }, true],
+    ['VS16 emoji, cursor one left', 'ab⚠️x', { 26: '› ab⚠️ x' }, { x: 6, y: 26 }, false],
+    ['line exactly fills the width', 'x'.repeat(97), { 25: `› ${'x'.repeat(97)}` }, { x: 2, y: 26 }, true],
+    ['blank row below, cursor not at text start', 'x'.repeat(97), { 25: `› ${'x'.repeat(97)}` }, { x: 5, y: 26 }, false],
+    ['one cell past the width', 'x'.repeat(98), { 25: `› ${'x'.repeat(97)}`, 26: '  x' }, { x: 3, y: 26 }, true],
+  ] as const)('judges the cursor position: %s', (_name, text, rows, cursor, clears) => {
+    const { term, writes, screen } = tallTerminal(text, codex0167Screen(rows), cursor);
+    expect(clearCommittedCodexComposerResidue(term, screen, context)).toBe(clears);
+    expect(writes.length).toBe(clears ? 1 : 0);
+  });
+});
+
+describe('worker 5s recheck with a Codex composer residue', () => {
+  // Runs the real worker functions against an injected scope.
+  async function recheck(webInputAfterWrite: boolean, adoptMode = false) {
+    const t = codexTerminal(900);
+    const adapter = createCodexAdapter();
+    t.setBusy(true);
+    expect(await write(t.target, STEERED)).toMatchObject({ submitted: true });
+    commitToRollout(STEERED);
+    endTurnInRollout();
+    t.setBusy(false);
+    t.restore(STEERED);
+    const flushPending = vi.fn(async () => {});
+    const scope: Record<string, any> = {
+      cliAdapter: adapter, backend: t.target, lastInitConfig: { cliId: 'codex', nativeSessionTitle: 'T', adoptMode },
+      cliSpawnGeneration: 1, nativeInputBlockRetryTimer: null, nativeInputBlockLogged: true,
+      NATIVE_INPUT_BLOCK_RECHECK_MS: 5_000, hasPendingInputForFlush: () => true, pendingInjections: [],
+      flushPending, flushPendingInjections: vi.fn(async () => {}), log: () => {},
+      get webTerminalInputGeneration() { return webInput; },
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true, captureBackendScreen: () => '',
+      traexDimComposerAllowsDelivery: () => false, adapterInputHandle: (x: unknown) => x,
+      clearOwnCodexComposerResidue,
+    };
+    for (const name of ['sessionInputSurfaceSnapshotNow', 'sessionInputSurfaceNow', 'sessionInputBlocksDeliveryNow',
+      'codexResidueContext', 'clearOwnCodexResidueBeforeDelivery', 'armNativeInputBlockRecheck']) {
+      scope[name] = loadWorkerFunction(name, scope);
+    }
+    expect(scope.sessionInputBlocksDeliveryNow()).toBe(true);
+    if (webInputAfterWrite) webInput++;
+    scope.armNativeInputBlockRecheck();
+    await flushFakeTimers(9_000);
+    const rearmed = scope.nativeInputBlockRetryTimer !== null;
+    if (scope.nativeInputBlockRetryTimer) clearTimeout(scope.nativeInputBlockRetryTimer);
+    return { t, flushPending, rearmed };
+  }
+
+  it('clears a proven residue and resumes the held input', async () => {
+    const { t, flushPending } = await recheck(false);
+    expect(t.clearKeys()).toBe(1);
+    expect(t.draft()).toBe('');
+    expect(flushPending).toHaveBeenCalled();
+  });
+
+  it('keeps holding after web-terminal input', async () => {
+    const { t, flushPending, rearmed } = await recheck(true);
+    expect(t.clearKeys()).toBe(0);
+    expect(t.draft()).toBe(STEERED);
+    expect(flushPending).not.toHaveBeenCalled();
+    expect(rearmed).toBe(true);
+  });
+
+  it('keeps holding in an adopted pane', async () => {
+    const { t, flushPending, rearmed } = await recheck(false, true);
+    expect(t.clearKeys()).toBe(0);
+    expect(t.draft()).toBe(STEERED);
+    expect(flushPending).not.toHaveBeenCalled();
+    expect(rearmed).toBe(true);
   });
 });
