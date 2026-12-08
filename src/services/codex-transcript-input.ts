@@ -1,6 +1,7 @@
 import type { PtyHandle } from '../adapters/cli/types.js';
 import { codexNativeComposerState } from './codex-terminal-session.js';
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
+import { clearCommittedCodexComposerResidue } from './codex-composer-residue.js';
 import { delay, scaleMs } from '../utils/timing.js';
 
 /** Native full-screen pager chrome, not a mention in conversation/scrollback.
@@ -87,6 +88,17 @@ export async function prepareCodexTranscriptInput(terminal: PtyHandle): Promise<
     if (state && transcriptFooter(state.viewport) === undefined) {
       const composer = codexNativeComposerState(state, { allowCodex0146Hints: true });
       if (composer === 'empty') { closing.delete(terminal); return undefined; }
+      // Codex can restore a steer it already committed into the composer at
+      // turn end. Clear only that exact, rollout-proven botmux input (each one
+      // at most once), then keep observing: writing still needs 'empty', and
+      // the frames before Codex applies the clear are a redraw, not a draft.
+      if (clearCommittedCodexComposerResidue(terminal, state)) {
+        draftSince = undefined;
+        redrawing = true;
+        await delay(50);
+        state = capture(terminal);
+        continue;
+      }
       // A close can expose a draft-looking redraw frame before the empty
       // composer settles. Observe within the existing deadline; never write
       // through a draft.

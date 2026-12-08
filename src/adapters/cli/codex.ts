@@ -25,6 +25,7 @@ import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexCo
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInputBox } from '../../services/codex-transcript-input.js';
+import { bindCodexSubmittedInputSession, rememberCodexSubmittedInput } from '../../services/codex-composer-residue.js';
 
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
@@ -582,6 +583,10 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           }
           : undefined;
 
+      // Remember what this process is about to receive: if Codex later
+      // restores this committed input into its composer, the next write can
+      // recognise the residue as ours (see codex-composer-residue).
+      const submittedInput = rememberCodexSubmittedInput(pty, content, { sessionId: expectedRemoteSid, codexHome: dataHome() });
       try {
         // Enter is a separate write right after the frame (see the tmux
         // backend's submitBracketedPaste): in one write it can be stranded in
@@ -591,6 +596,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
       const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
+      if (match.found && match.ownershipProven) bindCodexSubmittedInputSession(submittedInput, match.cliSessionId);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
       // In-band budget exhausted. Hand the worker a recheck closure: a
       // slow-startup Codex (or one whose first turn is delayed by a heavy
